@@ -359,15 +359,15 @@ The app uses grouped Streamlit navigation with one collapsible sidebar, a shared
 ## Ollama / Qwen setup
 
 1. Install Ollama: https://ollama.com/download
-2. Pull the preferred model:
+2. Pull the lightweight model (recommended for systems with limited memory):
    ```bash
-   ollama pull qwen3.5:4b
+   ollama pull qwen3:0.6b
    ```
 3. Ensure the service is running:
    ```bash
    ollama serve
    ```
-4. The assistant uses `qwen3.5:4b` by default. Keep Ollama running while requesting explanations.
+4. The assistant uses `qwen3:0.6b` by default and prefers `qwen3:4b` as a fallback. If neither is installed, it tries the smallest other model reported by Ollama. The selected model is shown in the assistant page. Close other memory-heavy applications if Ollama reports insufficient system memory.
 
 If Ollama or the model is unavailable, the assistant page shows clear installation/connection messages and the rest of the application keeps working.
 
@@ -407,5 +407,3 @@ See `PROJECT_PROGRESS.md` for the current status of each feature and the impleme
 - The local Ollama service/model must be installed and running for a live AI explanation; the rest of the app remains usable when it is unavailable.
 - Daily history is not a real-time feed. The UI displays the source and observation timestamp.
 - Model probabilities are experimental and not financial advice or a guarantee of future performance.
-
-

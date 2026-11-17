@@ -16,7 +16,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import OllamaAssistant  # noqa: E402
+from modules.ai_assistant import DEFAULT_MODEL, OllamaAssistant  # noqa: E402
 from modules.charting import render_interactive_chart  # noqa: E402
 from modules.database import get_connection  # noqa: E402
 from modules.indicators import IndicatorEngine  # noqa: E402
@@ -67,7 +67,7 @@ def _provider_chain(symbol: str, expiry: str):
 
 
 @st.cache_resource(show_spinner=False)
-def _assistant(model_name: str):
+def _assistant(model_name: str, model_cache_version: str):
     return OllamaAssistant(model=model_name)
 
 
@@ -485,7 +485,7 @@ def app():
         ask_assistant = st.button("Ask Qwen to explain this analysis", key="prediction_equity_qwen")
 
     if ask_assistant:
-        assistant = _assistant(st.session_state.get("ollama_model", "qwen3.5:4b"))
+        assistant = _assistant(st.session_state.get("ollama_model", DEFAULT_MODEL), DEFAULT_MODEL)
         question = (
             "Explain the current condition, trend, supporting and contradicting evidence, levels, risks, "
             "invalidation conditions, and whether waiting or a paper trade is more prudent. "

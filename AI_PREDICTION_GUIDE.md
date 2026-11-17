@@ -32,7 +32,7 @@ BUY/SELL/HOLD is derived in Python from the supplied model probabilities and tec
 
 Select **Ask Qwen to explain this analysis** to send structured market, indicator, prediction, option, and signal values to the local Ollama assistant. Python calculates all financial values; Qwen is asked to interpret only the supplied data. If Ollama or the model is unavailable, the page keeps working and reports that state without blocking data or predictions.
 
-The local assistant is configured for `qwen3.5:4b` at `http://localhost:11434`. Install/start Ollama and pull the model using the commands in [README.md](README.md). Live model connectivity has not been verified unless the page reports both Ollama and model ready.
+The local assistant defaults to `qwen3:0.6b` at `http://localhost:11434` to reduce memory use. Install it and start Ollama using the steps in [README.md](README.md). It prefers `qwen3:4b` as a fallback, then tries the smallest other installed model. The selected model is shown on the assistant page, and connection status can be refreshed there.
 
 ## Important limitations
 

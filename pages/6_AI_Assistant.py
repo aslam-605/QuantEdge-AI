@@ -1,4 +1,4 @@
-"""Page 6: AI Market Assistant (Ollama + Qwen3.5 4B)."""
+"""Page 6: AI Market Assistant (Ollama + Qwen3)."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import OllamaAssistant  # noqa: E402
+from modules.ai_assistant import DEFAULT_MODEL, OllamaAssistant  # noqa: E402
 
 @st.cache_resource(show_spinner=False)
-def _assistant_for_model(model_name: str):
+def _assistant_for_model(model_name: str, model_cache_version: str):
     return OllamaAssistant(model=model_name)
 
 CONTEXTS = [
@@ -35,63 +35,100 @@ CONTEXTS = [
 
 
 def app():
-    st.caption("Qwen interprets supplied market data; Python remains the source of all calculated values.")
-
-    assistant = _assistant_for_model(st.session_state.get("ollama_model", "qwen3.5:4b"))
+    assistant = _assistant_for_model(st.session_state.get("ollama_model", DEFAULT_MODEL), DEFAULT_MODEL)
     status = assistant.status()
-    status_columns = st.columns(2)
-    status_columns[0].metric("Ollama service", "Connected" if status["connected"] else "Unavailable")
-    status_columns[1].metric("Qwen model", "Ready" if status["available"] else "Unavailable")
-    if not status["available"]:
-        st.info("Start Ollama and load qwen3.5:4b to enable answers. Market data and the rest of the terminal remain available.")
+    if not status["available"] and st.button("Retry assistant connection", key="retry_assistant_connection"):
+        status = assistant.status(refresh=True)
 
-    context = st.selectbox("Explanation context", CONTEXTS, index=CONTEXTS.index("market_summary"))
+    history = st.session_state.setdefault("qe_chat_history", [])
+    header, state, clear = st.columns([5, 2, 1], vertical_alignment="center")
+    with header:
+        st.subheader("QuantEdge Assistant")
+        st.caption("Ask about the selected market analysis. Replies stream as they’re generated.")
+    with state:
+        st.caption(
+            f"{'●' if status['available'] else '○'} "
+            f"{status['model'] if status['available'] else 'Assistant offline'}"
+        )
+    with clear:
+        if st.button("New chat", icon=":material/add:", use_container_width=True):
+            history.clear()
+            st.session_state.pop("qe_last_ai_insight", None)
+            st.rerun()
+
+    if status["fallback_used"]:
+        st.caption(f"Using installed {status['model']} instead of {status['requested_model']}.")
+    if not status["available"]:
+        st.warning(
+            f"Local Ollama or {status['model']} is unavailable. Start Ollama and confirm the model is installed."
+        )
+
     selected_instrument = st.session_state.get("qe_selected_instrument", "No instrument selected")
     data_context = st.session_state.get("qe_analysis_payload")
     if data_context is None:
         data_context = st.session_state.get("qe_market_snapshot", {})
-    st.caption(f"Selected context: {selected_instrument} · Source values only; missing fields remain unavailable.")
+    st.caption(f"Analysis context: {selected_instrument} · Python-calculated values are the source of market facts.")
+    with st.expander("Conversation settings", expanded=False):
+        context = st.selectbox("Answer style", CONTEXTS, index=CONTEXTS.index("market_summary"))
 
-    suggested = [
-        "Analyse current NIFTY conditions.",
-        "Explain this option contract.",
-        "What supports or contradicts the current signal?",
-        "What are the important risks?",
-    ]
-    prompt_columns = st.columns(4)
-    for column, prompt in zip(prompt_columns, suggested):
-        if column.button(prompt, key=f"assistant_suggestion_{suggested.index(prompt)}", use_container_width=True):
-            st.session_state["qe_pending_chat_question"] = prompt
-            st.rerun()
-
-    history = st.session_state.setdefault("qe_chat_history", [])
-    for item in history[-30:]:
+    for item in history[-20:]:
         with st.chat_message(item["role"]):
             st.markdown(item["content"])
 
-    prompt = st.chat_input("Ask about the selected instrument or supplied analysis")
+    if not history:
+        st.markdown("### What would you like to understand?")
+        st.write("Ask a follow-up or start with one of these:")
+        suggested = [
+            "Summarise the current market analysis",
+            "Explain the current signal and its risks",
+            "What does this technical indicator mean?",
+        ]
+        prompt_columns = st.columns(len(suggested))
+        for column, suggestion in zip(prompt_columns, suggested):
+            if column.button(
+                suggestion,
+                key=f"assistant_suggestion_{suggestion}",
+                use_container_width=True,
+                disabled=not status["available"],
+            ):
+                st.session_state["qe_pending_chat_question"] = suggestion
+                st.rerun()
+
+    prompt = st.chat_input(
+        "Message QuantEdge Assistant…",
+        disabled=not status["available"],
+    )
     if st.session_state.get("qe_pending_chat_question"):
         prompt = st.session_state.pop("qe_pending_chat_question")
     if prompt:
+        prior_messages = history[-6:]
         history.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
-        if not status["available"]:
-            answer = "Ollama/Qwen is unavailable. No AI response was generated; the displayed market data remains unchanged."
-        else:
-            try:
-                with st.spinner("Qwen is interpreting the supplied data..."):
-                    result = assistant.chat(prompt, context=context, structured_data=data_context, max_tokens=400)
-                answer = result.get("assistant_reply", "No answer returned.") if result.get("success") else result.get("message", "Ollama did not return a response.")
-            except Exception as exc:
-                answer = f"The local assistant could not complete this request: {exc}"
-        history.append({"role": "assistant", "content": answer})
-        st.session_state["qe_last_ai_insight"] = answer
-        history[:] = history[-30:]
+        answer = ""
+        failure = None
         with st.chat_message("assistant"):
-            st.markdown(answer)
+            try:
+                answer = st.write_stream(
+                    assistant.stream_chat(
+                        prompt,
+                        context=context,
+                        structured_data=data_context,
+                        max_tokens=256,
+                        conversation_history=prior_messages,
+                    )
+                )
+            except Exception as exc:
+                failure = str(exc)
+                st.error(f"The assistant could not complete this reply: {failure}")
+        if answer:
+            history.append({"role": "assistant", "content": answer})
+            st.session_state["qe_last_ai_insight"] = answer
+        elif failure:
+            history.append({"role": "assistant", "content": f"Reply failed: {failure}"})
+        history[:] = history[-20:]
 
-    st.caption("Qwen does not execute trades or invent prices, option values, Greeks, or indicators.")
+    st.caption("Local AI · No trades are executed. Verify market values and treat model explanations as fallible.")
 
 
 if __name__ == "__main__":

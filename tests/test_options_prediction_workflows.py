@@ -179,7 +179,7 @@ class TestIntegratedAnalysisHelpers(unittest.TestCase):
             text = ""
 
             def json(self):
-                return {"models": [{"name": "qwen3.5:4b"}]} if self.is_tags else {"message": {"content": "The supplied trend is bullish."}}
+                return {"models": [{"name": "qwen3:0.6b"}]} if self.is_tags else {"message": {"content": "The supplied trend is bullish."}}
 
             is_tags = True
 
@@ -191,7 +191,160 @@ class TestIntegratedAnalysisHelpers(unittest.TestCase):
             result = assistant.chat("Explain", structured_data={"price": 123.0})
         self.assertTrue(result["success"])
         self.assertIn("bullish", result["assistant_reply"])
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "qwen3:0.6b")
         self.assertIn("price", post.call_args.kwargs["json"]["messages"][1]["content"])
+
+    def test_qwen35_uses_installed_qwen3_fallback(self):
+        class FakeResponse:
+            ok = True
+
+            def json(self):
+                return {"models": [{"name": "qwen3:0.6b"}]}
+
+        class FakeChatResponse:
+            ok = True
+
+            def json(self):
+                return {
+                    "message": {
+                        "content": "The supplied data is historical.",
+                        "thinking": "This private reasoning is not the final answer.",
+                    }
+                }
+
+        with patch("modules.ai_assistant.requests.get", return_value=FakeResponse()), patch(
+            "modules.ai_assistant.requests.post", return_value=FakeChatResponse()
+        ) as post:
+            assistant = OllamaAssistant(model="qwen3.5:4b")
+            status = assistant.status()
+            result = assistant.chat("Summarise.", structured_data={"status": "HISTORICAL"})
+
+        self.assertTrue(status["available"])
+        self.assertTrue(status["fallback_used"])
+        self.assertEqual(status["requested_model"], "qwen3.5:4b")
+        self.assertEqual(status["model"], "qwen3:0.6b")
+        self.assertTrue(result["success"])
+        self.assertNotIn("private reasoning", result["assistant_reply"])
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "qwen3:0.6b")
+
+    def test_default_model_falls_back_to_an_installed_chat_model(self):
+        response = type(
+            "TagsResponse",
+            (),
+            {
+                "ok": True,
+                "json": lambda self: {
+                    "models": [{"name": "gemma4:12b", "size": 8_000_000_000}]
+                },
+            },
+        )()
+        model_response = type("ModelResponse", (), {"ok": True})()
+        with patch("modules.ai_assistant.requests.get", return_value=response), patch(
+            "modules.ai_assistant.requests.post", return_value=model_response
+        ):
+            assistant = OllamaAssistant()
+
+        status = assistant.status()
+        self.assertTrue(status["available"])
+        self.assertTrue(status["fallback_used"])
+        self.assertEqual(status["model"], "gemma4:12b")
+
+    def test_advertised_model_is_not_ready_when_ollama_cannot_load_it(self):
+        tags_response = type(
+            "TagsResponse",
+            (),
+            {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:0.6b"}]}},
+        )()
+        missing_model_response = type("ModelResponse", (), {"ok": False})()
+        with patch("modules.ai_assistant.requests.get", return_value=tags_response), patch(
+            "modules.ai_assistant.requests.post", return_value=missing_model_response
+        ):
+            assistant = OllamaAssistant()
+
+        self.assertTrue(assistant.status()["connected"])
+        self.assertFalse(assistant.status()["available"])
+
+    def test_assistant_status_can_be_refreshed_after_ollama_starts(self):
+        tags_response = type(
+            "TagsResponse",
+            (),
+            {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:0.6b"}]}},
+        )()
+        model_response = type("ModelResponse", (), {"ok": True})()
+        with patch(
+            "modules.ai_assistant.requests.get",
+            side_effect=[ConnectionError("Ollama is starting"), tags_response],
+        ) as get, patch("modules.ai_assistant.requests.post", return_value=model_response):
+            assistant = OllamaAssistant()
+            self.assertFalse(assistant.status()["available"])
+
+            status = assistant.status(refresh=True)
+
+        self.assertTrue(status["available"])
+        self.assertEqual(get.call_count, 2)
+
+    def test_qwen_thinking_without_final_content_is_not_returned_as_answer(self):
+        response = type(
+            "ChatResponse",
+            (),
+            {
+                "ok": True,
+                "json": lambda self: {
+                    "message": {
+                        "content": "",
+                        "thinking": "Reasoning only; no final answer was generated.",
+                    }
+                },
+            },
+        )()
+        with patch(
+            "modules.ai_assistant.requests.get",
+            return_value=type("TagsResponse", (), {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:4b"}]}})(),
+        ), patch("modules.ai_assistant.requests.post", return_value=response):
+            assistant = OllamaAssistant(model="qwen3:4b")
+            result = assistant.chat("Summarise.")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "empty_response")
+        self.assertEqual(result["message"], "Ollama returned no final answer.")
+
+    def test_qwen_streams_reply_and_includes_recent_chat_history(self):
+        class FakeResponse:
+            ok = True
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def iter_lines(self, decode_unicode=False):
+                return iter([
+                    b'{"message":{"content":"Hello "},"done":false}',
+                    b'{"message":{"content":"there."},"done":false}',
+                ])
+
+        with patch(
+            "modules.ai_assistant.requests.get",
+            return_value=type("TagsResponse", (), {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:0.6b"}]}})(),
+        ), patch("modules.ai_assistant.requests.post", return_value=FakeResponse()) as post:
+            assistant = OllamaAssistant()
+            history = [{"role": "user", "content": f"Earlier {i}"} for i in range(8)]
+            streamed = "".join(
+                assistant.stream_chat(
+                    "Current question",
+                    structured_data={"status": "HISTORICAL"},
+                    conversation_history=history,
+                )
+            )
+
+        self.assertEqual(streamed, "Hello there.")
+        payload = post.call_args.kwargs["json"]
+        self.assertTrue(payload["stream"])
+        self.assertEqual(payload["options"]["num_predict"], 320)
+        self.assertEqual([item["content"] for item in payload["messages"][1:-1]], [f"Earlier {i}" for i in range(2, 8)])
+        self.assertEqual(payload["messages"][-1]["role"], "user")
 
 
 if __name__ == "__main__":

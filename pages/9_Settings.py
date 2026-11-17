@@ -14,13 +14,13 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import OllamaAssistant  # noqa: E402
+from modules.ai_assistant import DEFAULT_MODEL, OllamaAssistant  # noqa: E402
 from modules.charting import CHART_INDICATORS  # noqa: E402
 from modules.market_data import DEFAULT_FEEDS, market  # noqa: E402
 
 
 @st.cache_resource(show_spinner=False)
-def _assistant_for_model(model_name: str):
+def _assistant_for_model(model_name: str, model_cache_version: str):
     return OllamaAssistant(model=model_name)
 
 
@@ -85,15 +85,19 @@ def app():
         st.subheader("AI and ML")
         model_name = st.text_input(
             "Ollama model",
-            value=st.session_state.get("ollama_model", "qwen3.5:4b"),
+            value=st.session_state.get("ollama_model", DEFAULT_MODEL),
             help="Local Ollama model tag.",
         )
         st.session_state["ollama_model"] = model_name
-        assistant = _assistant_for_model(model_name)
+        assistant = _assistant_for_model(model_name, DEFAULT_MODEL)
         status = assistant.status()
         ai_columns = st.columns(2)
         ai_columns[0].metric("Ollama service", "Connected" if status["connected"] else "Unavailable")
         ai_columns[1].metric("Model", "Ready" if status["available"] else "Unavailable")
+        if status["fallback_used"]:
+            st.info(
+                f"{status['requested_model']} is unavailable. Using the installed {status['model']} model instead."
+            )
         ml_settings = st.session_state.setdefault("qe_ml_settings", {"lookahead_days": 5, "bear_threshold": -0.03, "bull_threshold": 0.03})
         ml_columns = st.columns(3)
         ml_settings["lookahead_days"] = ml_columns[0].selectbox("Prediction horizon", [3, 5, 10, 20], index=[3, 5, 10, 20].index(ml_settings.get("lookahead_days", 5)))
