@@ -401,3 +401,7 @@ See `PROJECT_PROGRESS.md` for the current status of each feature and the impleme
 - LM Studio's local server and a loaded chat model are required for live AI explanations; the rest of the app remains usable when they are unavailable.
 - Daily history is not a real-time feed. The UI displays the source and observation timestamp.
 - Model probabilities are experimental and not financial advice or a guarantee of future performance.
+## License
+
+This project is licensed under the MIT License.
+See the [LICENSE](LICENSE) file for details.
