@@ -28,11 +28,11 @@ If no validated model exists, the page displays market and technical analysis bu
 
 BUY/SELL/HOLD is derived in Python from the supplied model probabilities and technical values. Entry, stop, targets, risk/reward, confidence, supporting/contradicting reasons, invalidating conditions, and freshness are shown only when available. Chart markers represent the current generated signal; they are not historical trades. Paper-trading orders are separate, simulated, and require confirmation.
 
-## Qwen explanation
+## LM Studio explanation
 
-Select **Ask Qwen to explain this analysis** to send structured market, indicator, prediction, option, and signal values to the local Ollama assistant. Python calculates all financial values; Qwen is asked to interpret only the supplied data. If Ollama or the model is unavailable, the page keeps working and reports that state without blocking data or predictions.
+Select **Ask LM Studio to explain this analysis** to send structured market, indicator, prediction, option, and signal values to the local model. Python calculates all financial values; the model is asked to interpret only the supplied data. If LM Studio or a loaded model is unavailable, the page reports that state without blocking data or predictions.
 
-The local assistant defaults to `qwen3:0.6b` at `http://localhost:11434` to reduce memory use. Install it and start Ollama using the steps in [README.md](README.md). It prefers `qwen3:4b` as a fallback, then tries the smallest other installed model. The selected model is shown on the assistant page, and connection status can be refreshed there.
+The local assistant uses the OpenAI Python client with LM Studio at `http://localhost:1235/v1` and defaults to `qwen2.5-1.5b-instruct`. No LM Studio API key is required. Start the server and load the chat model; configure its ID in **Settings → AI models**. The assistant page shows connection/model status and offers a retry action.
 
 ## Important limitations
 

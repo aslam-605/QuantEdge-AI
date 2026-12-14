@@ -1,4 +1,4 @@
-"""Page 6: AI Market Assistant (Ollama + Qwen3)."""
+"""Page 6: AI Market Assistant (LM Studio)."""
 
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import DEFAULT_MODEL, OllamaAssistant  # noqa: E402
+from modules.ai_assistant import DEFAULT_MODEL, LMStudioAssistant  # noqa: E402
 
 @st.cache_resource(show_spinner=False)
 def _assistant_for_model(model_name: str, model_cache_version: str):
-    return OllamaAssistant(model=model_name)
+    return LMStudioAssistant(model=model_name)
 
 CONTEXTS = [
     "market_trends",
@@ -35,7 +35,7 @@ CONTEXTS = [
 
 
 def app():
-    assistant = _assistant_for_model(st.session_state.get("ollama_model", DEFAULT_MODEL), DEFAULT_MODEL)
+    assistant = _assistant_for_model(st.session_state.get("lm_studio_model", DEFAULT_MODEL), DEFAULT_MODEL)
     status = assistant.status()
     if not status["available"] and st.button("Retry assistant connection", key="retry_assistant_connection"):
         status = assistant.status(refresh=True)
@@ -46,22 +46,44 @@ def app():
         st.subheader("QuantEdge Assistant")
         st.caption("Ask about the selected market analysis. Replies stream as they’re generated.")
     with state:
-        st.caption(
-            f"{'●' if status['available'] else '○'} "
-            f"{status['model'] if status['available'] else 'Assistant offline'}"
-        )
+        if status["available"]:
+            state_text = f"● {status['model']}"
+            if status["model_loaded"] is None:
+                state_text += " (load state unverified)"
+        elif not status["connected"]:
+            state_text = "○ LM Studio offline"
+        elif status["model"] and not status["model_found"]:
+            state_text = f"○ Model {status['model']} not found"
+        elif status["model_found"] and not status["chat_model"]:
+            state_text = f"○ {status['model']} is not a chat model"
+        elif status["model"] and status["model_loaded"] is False:
+            state_text = f"○ Load {status['model']} in LM Studio"
+        else:
+            state_text = "○ No loaded chat model"
+        st.caption(state_text)
     with clear:
         if st.button("New chat", icon=":material/add:", use_container_width=True):
             history.clear()
             st.session_state.pop("qe_last_ai_insight", None)
             st.rerun()
 
-    if status["fallback_used"]:
-        st.caption(f"Using installed {status['model']} instead of {status['requested_model']}.")
     if not status["available"]:
-        st.warning(
-            f"Local Ollama or {status['model']} is unavailable. Start Ollama and confirm the model is installed."
-        )
+        if not status["connected"]:
+            st.warning(f"Cannot connect to LM Studio at {status['api_url']}. Start its local server, then retry.")
+        elif status["model"] and not status["model_found"]:
+            available_models = f" Available IDs: {', '.join(status['models'])}." if status["models"] else ""
+            st.warning(f"Model ID '{status['model']}' is not available in LM Studio.{available_models}")
+        elif status["model_found"] and not status["chat_model"]:
+            chat_models = f" Chat model IDs: {', '.join(status['chat_models'])}." if status["chat_models"] else ""
+            st.warning(f"Model '{status['model']}' cannot be used for chat.{chat_models}")
+        elif status["model"] and status["model_loaded"] is False:
+            st.warning(f"Model '{status['model']}' is available but not loaded in LM Studio. Load it, then retry.")
+        elif status["models"]:
+            st.warning(f"No model is loaded for chat. Available model IDs: {', '.join(status['models'])}.")
+        else:
+            st.warning("LM Studio is connected but has no available chat models.")
+    elif status["model_loaded"] is None:
+        st.caption("LM Studio's OpenAI API lists this model, but its loaded state could not be verified.")
 
     selected_instrument = st.session_state.get("qe_selected_instrument", "No instrument selected")
     data_context = st.session_state.get("qe_analysis_payload")
@@ -109,15 +131,16 @@ def app():
         failure = None
         with st.chat_message("assistant"):
             try:
-                answer = st.write_stream(
-                    assistant.stream_chat(
-                        prompt,
-                        context=context,
-                        structured_data=data_context,
-                        max_tokens=256,
-                        conversation_history=prior_messages,
+                with st.spinner("Generating response with LM Studio..."):
+                    answer = st.write_stream(
+                        assistant.stream_chat(
+                            prompt,
+                            context=context,
+                            structured_data=data_context,
+                            max_tokens=256,
+                            conversation_history=prior_messages,
+                        )
                     )
-                )
             except Exception as exc:
                 failure = str(exc)
                 st.error(f"The assistant could not complete this reply: {failure}")

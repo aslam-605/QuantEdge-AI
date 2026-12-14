@@ -16,7 +16,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import DEFAULT_MODEL, OllamaAssistant  # noqa: E402
+from modules.ai_assistant import DEFAULT_MODEL, LMStudioAssistant  # noqa: E402
 from modules.charting import render_interactive_chart  # noqa: E402
 from modules.database import get_connection  # noqa: E402
 from modules.indicators import IndicatorEngine  # noqa: E402
@@ -68,7 +68,7 @@ def _provider_chain(symbol: str, expiry: str):
 
 @st.cache_resource(show_spinner=False)
 def _assistant(model_name: str, model_cache_version: str):
-    return OllamaAssistant(model=model_name)
+    return LMStudioAssistant(model=model_name)
 
 
 def _fmt(value, decimals: int = 2) -> str:
@@ -342,7 +342,7 @@ def app():
             "chain_context": chain_stats,
         }
         st.session_state["qe_analysis_payload"] = _json_safe(analysis_payload)
-        ask_assistant = st.button("Ask Qwen to explain this option context", key="prediction_option_qwen")
+        ask_assistant = st.button("Ask LM Studio to explain this option context", key="prediction_option_lm_studio")
     else:
         with st.spinner(f"Fetching latest available {label} data..."):
             history = _latest_history(symbol, interval)
@@ -482,23 +482,23 @@ def app():
             "signal": signal,
         }
         st.session_state["qe_analysis_payload"] = _json_safe(analysis_payload)
-        ask_assistant = st.button("Ask Qwen to explain this analysis", key="prediction_equity_qwen")
+        ask_assistant = st.button("Ask LM Studio to explain this analysis", key="prediction_equity_lm_studio")
 
     if ask_assistant:
-        assistant = _assistant(st.session_state.get("ollama_model", DEFAULT_MODEL), DEFAULT_MODEL)
+        assistant = _assistant(st.session_state.get("lm_studio_model", DEFAULT_MODEL), DEFAULT_MODEL)
         question = (
             "Explain the current condition, trend, supporting and contradicting evidence, levels, risks, "
             "invalidation conditions, and whether waiting or a paper trade is more prudent. "
             "Use only supplied values; explicitly say when information is unavailable."
         )
-        with st.spinner("Requesting an explanation from local Ollama..."):
+        with st.spinner("Requesting an explanation from LM Studio..."):
             answer = assistant.chat(question, context="trading_signals", structured_data=_json_safe(analysis_payload))
         if answer.get("success"):
             st.session_state["qe_last_ai_insight"] = answer.get("assistant_reply", "")
-            st.subheader("Qwen explanation")
+            st.subheader("LM Studio explanation")
             st.write(answer.get("assistant_reply", ""))
         else:
-            st.info(f"Local Ollama is unavailable: {answer.get('message', 'No response was returned.')}")
+            st.info(answer.get("message", "LM Studio did not return a response."))
 
 
 if __name__ == "__main__":

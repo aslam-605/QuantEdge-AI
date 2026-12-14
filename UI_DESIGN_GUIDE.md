@@ -34,7 +34,7 @@ Option charts must be exact-contract premium candles. If those candles are unava
 - **Market Overview:** index/FINNIFTY/portfolio summary, market summary, available watchlist movers, open paper positions, large chart, and current-session AI/signal summaries.
 - **Stock Explorer:** searchable supported stock selector, quote/freshness, indicator summary, chart, and AI-analysis shortcut.
 - **Options Chain:** underlying/expiry/strike/CE-PE selector, source labels, chain table, OI/PCR/max-pain, exact-contract candles, and analysis.
-- **AI Predictions:** instrument type first, then market and technical facts, validated model output, signal/risk section, chart, and Qwen explanation action.
+- **AI Predictions:** instrument type first, then market and technical facts, validated model output, signal/risk section, chart, and LM Studio explanation action.
 - **AI Assistant:** session chat with suggested prompts and the most recently selected structured analysis.
 - **Paper Trading:** Equity order, Options handoff, Open positions, Closed positions, and Trade history tabs.
 - **Portfolio:** summary followed by Overview, Positions, Performance, and Trade history tabs.

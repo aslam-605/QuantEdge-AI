@@ -14,14 +14,14 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import DEFAULT_MODEL, OllamaAssistant  # noqa: E402
+from modules.ai_assistant import DEFAULT_MODEL, LMStudioAssistant  # noqa: E402
 from modules.charting import CHART_INDICATORS  # noqa: E402
 from modules.market_data import DEFAULT_FEEDS, market  # noqa: E402
 
 
 @st.cache_resource(show_spinner=False)
 def _assistant_for_model(model_name: str, model_cache_version: str):
-    return OllamaAssistant(model=model_name)
+    return LMStudioAssistant(model=model_name)
 
 
 def app():
@@ -84,20 +84,31 @@ def app():
     with ai_tab:
         st.subheader("AI and ML")
         model_name = st.text_input(
-            "Ollama model",
-            value=st.session_state.get("ollama_model", DEFAULT_MODEL),
-            help="Local Ollama model tag.",
+            "LM Studio model ID",
+            value=st.session_state.get("lm_studio_model", DEFAULT_MODEL),
+            placeholder="Auto-select a model exposed by LM Studio",
+            help="Leave blank to auto-select; otherwise enter a model ID available in LM Studio.",
         )
-        st.session_state["ollama_model"] = model_name
+        st.session_state["lm_studio_model"] = model_name
         assistant = _assistant_for_model(model_name, DEFAULT_MODEL)
         status = assistant.status()
         ai_columns = st.columns(2)
-        ai_columns[0].metric("Ollama service", "Connected" if status["connected"] else "Unavailable")
-        ai_columns[1].metric("Model", "Ready" if status["available"] else "Unavailable")
-        if status["fallback_used"]:
-            st.info(
-                f"{status['requested_model']} is unavailable. Using the installed {status['model']} model instead."
-            )
+        ai_columns[0].metric("LM Studio server", "Connected" if status["connected"] else "Unavailable")
+        model_status = "Unavailable"
+        if status["model"]:
+            if not status["model_found"]:
+                model_status = "Not found"
+            elif not status["chat_model"]:
+                model_status = "Not a chat model"
+            elif status["model_loaded"] is True:
+                model_status = status["model"]
+            elif status["model_loaded"] is False:
+                model_status = "Not loaded"
+            elif status["available"]:
+                model_status = "Unverified"
+        ai_columns[1].metric("Loaded model", model_status)
+        if status["models"]:
+            st.caption(f"Model IDs reported by LM Studio: {', '.join(status['models'])}")
         ml_settings = st.session_state.setdefault("qe_ml_settings", {"lookahead_days": 5, "bear_threshold": -0.03, "bull_threshold": 0.03})
         ml_columns = st.columns(3)
         ml_settings["lookahead_days"] = ml_columns[0].selectbox("Prediction horizon", [3, 5, 10, 20], index=[3, 5, 10, 20].index(ml_settings.get("lookahead_days", 5)))

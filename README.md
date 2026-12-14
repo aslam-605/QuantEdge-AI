@@ -49,7 +49,7 @@ The application combines financial data analysis, machine learning and AI-powere
 
 ### 6. AI Assistant
 - AI-powered market analysis explanations.
-- Integration with locally running Ollama models.
+- Integration with locally running LM Studio models.
 - Natural language explanations of technical indicators and market scenarios.
 
 ### 7. Paper Trading
@@ -78,7 +78,7 @@ The application combines financial data analysis, machine learning and AI-powere
 | Model Persistence | Joblib |
 | Market Data | yfinance and supported data sources |
 | Database | SQLite |
-| AI Integration | Ollama |
+| AI Integration | LM Studio (OpenAI-compatible local API) |
 | Testing | Pytest |
 
 ---
@@ -216,13 +216,13 @@ Trained model files are excluded from this GitHub repository. Follow the project
 
 ## 🧠 Local AI Integration
 
-The AI Assistant supports integration with Ollama for locally running language models.
+The AI Assistant connects to the OpenAI-compatible local server in LM Studio.
 
-Install Ollama from:
+Install LM Studio from:
 
-https://ollama.com/
+https://lmstudio.ai/
 
-Configure and download a compatible model according to your local hardware.
+Download and load `qwen2.5-1.5b-instruct` in LM Studio, then start its local server on port `1235`. QuantEdge uses `http://localhost:1235/v1` and does not require an LM Studio API key for local inference.
 
 The AI assistant is intended to explain supplied market information. Numerical indicators and trading calculations should come from the application's data and analysis modules.
 
@@ -287,7 +287,7 @@ A locally run Streamlit application for Indian market analysis and simulated tra
 - CSV-based option-chain and exact-contract historical candle analysis
 - Scikit-learn RandomForest predictions with forward-return labels and walk-forward metrics
 - Rule-based BUY / SELL / HOLD signal summaries
-- Optional local Ollama + Qwen3.5 4B explanations from supplied structured data
+- Optional local LM Studio explanations from supplied structured data
 - Equity and option paper trading with SQLite persistence
 - Portfolio and trade history
 
@@ -301,7 +301,7 @@ A locally run Streamlit application for Indian market analysis and simulated tra
 - ta
 - SQLite
 - requests
-- Ollama (local LLM, Qwen3.5 4B)
+- LM Studio (local LLM, OpenAI-compatible API)
 
 ## Install
 
@@ -356,20 +356,14 @@ The app uses grouped Streamlit navigation with one collapsible sidebar, a shared
 - `utils/` — helpers and validators
 - `tests/` — automated test suite
 
-## Ollama / Qwen setup
+## LM Studio setup
 
-1. Install Ollama: https://ollama.com/download
-2. Pull the lightweight model (recommended for systems with limited memory):
-   ```bash
-   ollama pull qwen3:0.6b
-   ```
-3. Ensure the service is running:
-   ```bash
-   ollama serve
-   ```
-4. The assistant uses `qwen3:0.6b` by default and prefers `qwen3:4b` as a fallback. If neither is installed, it tries the smallest other model reported by Ollama. The selected model is shown in the assistant page. Close other memory-heavy applications if Ollama reports insufficient system memory.
+1. Install LM Studio: https://lmstudio.ai/
+2. Download and load a chat model that fits your hardware.
+3. Start the local server from LM Studio's Developer tab, using port `1235`.
+4. QuantEdge connects to `http://localhost:1235/v1` and defaults to `qwen2.5-1.5b-instruct`. The model ID can be changed in **Settings → AI models**. No LM Studio API key is required for local inference.
 
-If Ollama or the model is unavailable, the assistant page shows clear installation/connection messages and the rest of the application keeps working.
+The assistant reports server, model-list, and loaded-model status and can retry the connection. If LM Studio or a loaded model is unavailable, no AI-generated or rule-based substitute response is shown.
 
 ## Market and options data limitations
 
@@ -404,6 +398,6 @@ See `PROJECT_PROGRESS.md` for the current status of each feature and the impleme
 ## Known limitations
 
 - Current options-feed and option-candle coverage depends on an authorized provider; yfinance returned no NSE expiries during the latest provider probe.
-- The local Ollama service/model must be installed and running for a live AI explanation; the rest of the app remains usable when it is unavailable.
+- LM Studio's local server and a loaded chat model are required for live AI explanations; the rest of the app remains usable when they are unavailable.
 - Daily history is not a real-time feed. The UI displays the source and observation timestamp.
 - Model probabilities are experimental and not financial advice or a guarantee of future performance.

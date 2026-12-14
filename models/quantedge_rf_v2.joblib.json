@@ -1,5 +1,5 @@
 {
-  "trained_at": "2026-11-17T16:05:48.720876+00:00",
+  "trained_at": "2026-11-18T13:24:41.171673+00:00",
   "model_type": "RandomForestClassifier",
   "features": [
     "ret_1",
@@ -19,11 +19,11 @@
     "bull": 0.03
   },
   "lookahead_days": 5,
-  "training_timestamp": "2026-11-17T16:05:48.720876+00:00",
-  "training_start": "2019-11-21 18:30:00+00:00",
-  "training_end": "2026-11-08 18:30:00+00:00",
+  "training_timestamp": "2026-11-18T13:24:41.171673+00:00",
+  "training_start": "2019-11-24 18:30:00+00:00",
+  "training_end": "2026-11-10 18:30:00+00:00",
   "rows_used": 1709,
-  "walkforward_f1": 0.8538811763035667,
+  "walkforward_f1": 0.8558609342842239,
   "class_counts": {
     "NEUTRAL": 1469,
     "BULLISH": 138,
@@ -34,10 +34,10 @@
     "lookahead": 5
   },
   "metrics": {
-    "accuracy": 0.8971880492091389,
-    "precision": 0.8312699918606881,
-    "recall": 0.8971880492091389,
-    "f1": 0.8538811763035667,
+    "accuracy": 0.8980667838312829,
+    "precision": 0.8357972668162098,
+    "recall": 0.8980667838312829,
+    "f1": 0.8558609342842239,
     "evaluation": "walk-forward out-of-sample"
   },
   "confusion_matrix": [
@@ -48,12 +48,12 @@
     ],
     [
       2,
-      1,
-      62
+      2,
+      61
     ],
     [
-      3,
-      1,
+      2,
+      2,
       1020
     ]
   ],

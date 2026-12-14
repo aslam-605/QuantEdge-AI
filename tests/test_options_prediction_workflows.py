@@ -5,12 +5,14 @@ from __future__ import annotations
 import sqlite3
 import unittest
 from datetime import date, datetime, timedelta, timezone
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
+from openai import APITimeoutError, OpenAIError
 
-from modules.ai_assistant import OllamaAssistant
+from modules.ai_assistant import LMStudioAssistant
 from modules.charting import interactive_candlestick_figure
 from modules.database import SCHEMA
 from modules.options_chain import (
@@ -29,6 +31,16 @@ from modules.signal_engine import generate_signal
 
 def _csv_bytes(rows: list[str]) -> bytes:
     return "\n".join(rows).encode("utf-8")
+
+
+def _assistant_fixture(model_ids: list[str], model_rows: list[dict]):
+    client = Mock()
+    client.models.list.return_value = SimpleNamespace(
+        data=[SimpleNamespace(id=model_id) for model_id in model_ids]
+    )
+    native_response = Mock(ok=True)
+    native_response.json.return_value = {"models": model_rows}
+    return client, native_response
 
 
 class TestOptionsDataWorkflow(unittest.TestCase):
@@ -173,178 +185,214 @@ class TestIntegratedAnalysisHelpers(unittest.TestCase):
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM options_trade_history").fetchone()[0], 1)
         connection.close()
 
-    def test_qwen_receives_supplied_data_and_returns_explanation(self):
-        class FakeResponse:
-            ok = True
-            text = ""
+    def test_lm_studio_detects_loaded_model_and_sends_structured_conversation(self):
+        model_id = "qwen2.5-1.5b-instruct"
+        client, native_response = _assistant_fixture(
+            [model_id, "text-embedding-nomic-embed-text-v1.5"],
+            [
+                {"type": "llm", "key": model_id, "loaded_instances": [{"id": model_id}]},
+                {"type": "embedding", "key": "text-embedding-nomic-embed-text-v1.5", "loaded_instances": []},
+            ],
+        )
+        client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="The supplied trend is bullish."))]
+        )
+        with patch("modules.ai_assistant.OpenAI", return_value=client) as openai_client, patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ) as get:
+            assistant = LMStudioAssistant()
+            status = assistant.status()
+            result = assistant.chat(
+                "Explain",
+                structured_data={"price": 123.0},
+                conversation_history=[{"role": "user", "content": "Earlier question"}],
+                max_tokens=42,
+            )
 
-            def json(self):
-                return {"models": [{"name": "qwen3:0.6b"}]} if self.is_tags else {"message": {"content": "The supplied trend is bullish."}}
-
-            is_tags = True
-
-        tags_response = FakeResponse()
-        chat_response = FakeResponse()
-        chat_response.is_tags = False
-        with patch("modules.ai_assistant.requests.get", return_value=tags_response), patch("modules.ai_assistant.requests.post", return_value=chat_response) as post:
-            assistant = OllamaAssistant()
-            result = assistant.chat("Explain", structured_data={"price": 123.0})
+        openai_client.assert_called_once_with(
+            base_url="http://localhost:1235/v1",
+            api_key="lm-studio",
+            timeout=90.0,
+            max_retries=0,
+        )
+        client.models.list.assert_called_once_with(timeout=3.0)
+        get.assert_called_once_with("http://localhost:1235/api/v1/models", timeout=3.0)
+        self.assertTrue(status["connected"])
+        self.assertTrue(status["available"])
+        self.assertTrue(status["model_loaded"])
+        self.assertTrue(status["chat_model"])
+        self.assertIn("text-embedding-nomic-embed-text-v1.5", status["models"])
+        self.assertEqual(status["model"], model_id)
         self.assertTrue(result["success"])
         self.assertIn("bullish", result["assistant_reply"])
-        self.assertEqual(post.call_args.kwargs["json"]["model"], "qwen3:0.6b")
-        self.assertIn("price", post.call_args.kwargs["json"]["messages"][1]["content"])
+        payload = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(payload["model"], model_id)
+        self.assertEqual(payload["max_tokens"], 42)
+        self.assertEqual(payload["messages"][1]["content"], "Earlier question")
+        self.assertIn("price", payload["messages"][-1]["content"])
 
-    def test_qwen35_uses_installed_qwen3_fallback(self):
-        class FakeResponse:
-            ok = True
-
-            def json(self):
-                return {"models": [{"name": "qwen3:0.6b"}]}
-
-        class FakeChatResponse:
-            ok = True
-
-            def json(self):
-                return {
-                    "message": {
-                        "content": "The supplied data is historical.",
-                        "thinking": "This private reasoning is not the final answer.",
-                    }
-                }
-
-        with patch("modules.ai_assistant.requests.get", return_value=FakeResponse()), patch(
-            "modules.ai_assistant.requests.post", return_value=FakeChatResponse()
-        ) as post:
-            assistant = OllamaAssistant(model="qwen3.5:4b")
-            status = assistant.status()
-            result = assistant.chat("Summarise.", structured_data={"status": "HISTORICAL"})
-
-        self.assertTrue(status["available"])
-        self.assertTrue(status["fallback_used"])
-        self.assertEqual(status["requested_model"], "qwen3.5:4b")
-        self.assertEqual(status["model"], "qwen3:0.6b")
-        self.assertTrue(result["success"])
-        self.assertNotIn("private reasoning", result["assistant_reply"])
-        self.assertEqual(post.call_args.kwargs["json"]["model"], "qwen3:0.6b")
-
-    def test_default_model_falls_back_to_an_installed_chat_model(self):
-        response = type(
-            "TagsResponse",
-            (),
-            {
-                "ok": True,
-                "json": lambda self: {
-                    "models": [{"name": "gemma4:12b", "size": 8_000_000_000}]
-                },
-            },
-        )()
-        model_response = type("ModelResponse", (), {"ok": True})()
-        with patch("modules.ai_assistant.requests.get", return_value=response), patch(
-            "modules.ai_assistant.requests.post", return_value=model_response
+    def test_lm_studio_reports_downloaded_but_unloaded_model_without_fabricating(self):
+        client, native_response = _assistant_fixture(
+            ["qwen2.5-1.5b-instruct"],
+            [{"type": "llm", "key": "qwen2.5-1.5b-instruct", "loaded_instances": []}],
+        )
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
         ):
-            assistant = OllamaAssistant()
-
-        status = assistant.status()
-        self.assertTrue(status["available"])
-        self.assertTrue(status["fallback_used"])
-        self.assertEqual(status["model"], "gemma4:12b")
-
-    def test_advertised_model_is_not_ready_when_ollama_cannot_load_it(self):
-        tags_response = type(
-            "TagsResponse",
-            (),
-            {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:0.6b"}]}},
-        )()
-        missing_model_response = type("ModelResponse", (), {"ok": False})()
-        with patch("modules.ai_assistant.requests.get", return_value=tags_response), patch(
-            "modules.ai_assistant.requests.post", return_value=missing_model_response
-        ):
-            assistant = OllamaAssistant()
+            assistant = LMStudioAssistant()
+            result = assistant.chat("Summarise.")
 
         self.assertTrue(assistant.status()["connected"])
         self.assertFalse(assistant.status()["available"])
+        self.assertFalse(assistant.status()["model_loaded"])
+        self.assertIn("not loaded", result["message"])
+        self.assertFalse(result["success"])
+        client.chat.completions.create.assert_not_called()
 
-    def test_assistant_status_can_be_refreshed_after_ollama_starts(self):
-        tags_response = type(
-            "TagsResponse",
-            (),
-            {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:0.6b"}]}},
-        )()
-        model_response = type("ModelResponse", (), {"ok": True})()
-        with patch(
-            "modules.ai_assistant.requests.get",
-            side_effect=[ConnectionError("Ollama is starting"), tags_response],
-        ) as get, patch("modules.ai_assistant.requests.post", return_value=model_response):
-            assistant = OllamaAssistant()
-            self.assertFalse(assistant.status()["available"])
+    def test_lm_studio_distinguishes_an_unknown_model_id_from_an_unloaded_model(self):
+        client, native_response = _assistant_fixture(
+            ["qwen2.5-1.5b-instruct"],
+            [{"type": "llm", "key": "qwen2.5-1.5b-instruct", "loaded_instances": []}],
+        )
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ):
+            assistant = LMStudioAssistant(model="unknown-model")
+            result = assistant.chat("Summarise.")
+
+        self.assertFalse(assistant.status()["model_found"])
+        self.assertIn("not available", result["message"])
+        self.assertNotIn("not loaded", result["message"])
+        client.chat.completions.create.assert_not_called()
+
+    def test_lm_studio_reports_connection_failure_without_rule_based_fallback(self):
+        client = Mock()
+        client.models.list.side_effect = OpenAIError("LM Studio is offline")
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get"
+        ) as get:
+            assistant = LMStudioAssistant()
+            result = assistant.chat("What is the current price?")
+
+        self.assertFalse(assistant.status()["connected"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "lm_studio_unavailable")
+        self.assertEqual(result["assistant_reply"], "I could not reach the local assistant right now.")
+        get.assert_not_called()
+        client.chat.completions.create.assert_not_called()
+
+    def test_lm_studio_connection_can_be_retried(self):
+        client, native_response = _assistant_fixture(
+            ["qwen2.5-1.5b-instruct"],
+            [{"type": "llm", "key": "qwen2.5-1.5b-instruct", "loaded_instances": [{"id": "qwen2.5-1.5b-instruct"}]}],
+        )
+        client.models.list.side_effect = [
+            OpenAIError("LM Studio is starting"),
+            client.models.list.return_value,
+        ]
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ) as get:
+            assistant = LMStudioAssistant()
+            self.assertFalse(assistant.status()["connected"])
 
             status = assistant.status(refresh=True)
 
+        self.assertTrue(status["connected"])
         self.assertTrue(status["available"])
-        self.assertEqual(get.call_count, 2)
+        self.assertEqual(client.models.list.call_count, 2)
+        get.assert_called_once_with("http://localhost:1235/api/v1/models", timeout=3.0)
 
-    def test_qwen_thinking_without_final_content_is_not_returned_as_answer(self):
-        response = type(
-            "ChatResponse",
-            (),
-            {
-                "ok": True,
-                "json": lambda self: {
-                    "message": {
-                        "content": "",
-                        "thinking": "Reasoning only; no final answer was generated.",
-                    }
-                },
-            },
-        )()
-        with patch(
-            "modules.ai_assistant.requests.get",
-            return_value=type("TagsResponse", (), {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:4b"}]}})(),
-        ), patch("modules.ai_assistant.requests.post", return_value=response):
-            assistant = OllamaAssistant(model="qwen3:4b")
-            result = assistant.chat("Summarise.")
+    def test_lm_studio_timeout_is_reported(self):
+        client, native_response = _assistant_fixture(
+            ["qwen2.5-1.5b-instruct"],
+            [{"type": "llm", "key": "qwen2.5-1.5b-instruct", "loaded_instances": [{"id": "qwen2.5-1.5b-instruct"}]}],
+        )
+        client.chat.completions.create.side_effect = APITimeoutError(request=Mock())
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ):
+            result = LMStudioAssistant().chat("Explain.")
 
         self.assertFalse(result["success"])
-        self.assertEqual(result["error_code"], "empty_response")
-        self.assertEqual(result["message"], "Ollama returned no final answer.")
+        self.assertEqual(result["error_code"], "lm_studio_timeout")
 
-    def test_qwen_streams_reply_and_includes_recent_chat_history(self):
-        class FakeResponse:
-            ok = True
-            status_code = 200
-
+    def test_lm_studio_streams_reply_and_recent_history(self):
+        class FakeStream:
             def __enter__(self):
                 return self
 
             def __exit__(self, *_args):
                 return False
 
-            def iter_lines(self, decode_unicode=False):
-                return iter([
-                    b'{"message":{"content":"Hello "},"done":false}',
-                    b'{"message":{"content":"there."},"done":false}',
-                ])
+            def __iter__(self):
+                return iter(
+                    [
+                        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello "))]),
+                        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="there."))]),
+                    ]
+                )
 
-        with patch(
-            "modules.ai_assistant.requests.get",
-            return_value=type("TagsResponse", (), {"ok": True, "json": lambda self: {"models": [{"name": "qwen3:0.6b"}]}})(),
-        ), patch("modules.ai_assistant.requests.post", return_value=FakeResponse()) as post:
-            assistant = OllamaAssistant()
+        client, native_response = _assistant_fixture(
+            ["qwen2.5-1.5b-instruct"],
+            [{"type": "llm", "key": "qwen2.5-1.5b-instruct", "loaded_instances": [{"id": "qwen2.5-1.5b-instruct"}]}],
+        )
+        client.chat.completions.create.return_value = FakeStream()
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ):
+            assistant = LMStudioAssistant()
             history = [{"role": "user", "content": f"Earlier {i}"} for i in range(8)]
             streamed = "".join(
                 assistant.stream_chat(
                     "Current question",
                     structured_data={"status": "HISTORICAL"},
+                    max_tokens=24,
                     conversation_history=history,
                 )
             )
 
         self.assertEqual(streamed, "Hello there.")
-        payload = post.call_args.kwargs["json"]
+        payload = client.chat.completions.create.call_args.kwargs
         self.assertTrue(payload["stream"])
-        self.assertEqual(payload["options"]["num_predict"], 320)
+        self.assertEqual(payload["max_tokens"], 24)
         self.assertEqual([item["content"] for item in payload["messages"][1:-1]], [f"Earlier {i}" for i in range(2, 8)])
         self.assertEqual(payload["messages"][-1]["role"], "user")
+
+    def test_lm_studio_does_not_treat_embedding_model_as_chat_model(self):
+        embedding_model = "text-embedding-nomic-embed-text-v1.5"
+        client, native_response = _assistant_fixture(
+            [embedding_model],
+            [{"type": "embedding", "key": embedding_model, "loaded_instances": [{"id": embedding_model}]}],
+        )
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ):
+            assistant = LMStudioAssistant(model=embedding_model)
+
+        status = assistant.status()
+        self.assertTrue(status["model_found"])
+        self.assertTrue(status["model_loaded"])
+        self.assertFalse(status["chat_model"])
+        self.assertFalse(status["available"])
+
+    def test_lm_studio_auto_selects_loaded_chat_model_not_embedding_model(self):
+        embedding_model = "text-embedding-nomic-embed-text-v1.5"
+        chat_model = "qwen2.5-1.5b-instruct"
+        client, native_response = _assistant_fixture(
+            [embedding_model, chat_model],
+            [
+                {"type": "embedding", "key": embedding_model, "loaded_instances": [{"id": embedding_model}]},
+                {"type": "llm", "key": chat_model, "loaded_instances": [{"id": chat_model}]},
+            ],
+        )
+        with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
+            "modules.ai_assistant.requests.get", return_value=native_response
+        ):
+            assistant = LMStudioAssistant(model="")
+
+        self.assertEqual(assistant.status()["model"], chat_model)
+        self.assertTrue(assistant.status()["available"])
 
 
 if __name__ == "__main__":

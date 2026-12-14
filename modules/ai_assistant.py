@@ -1,9 +1,4 @@
-"""Local AI assistant backed by Ollama.
-
-Uses Python requests against http://localhost:11434/api/chat.
-The assistant never fabricates market facts and always returns structured
-fallbacks when the local LLM is missing, overloaded, or returns invalid data.
-"""
+"""Local AI assistant backed by LM Studio's OpenAI-compatible API."""
 
 from __future__ import annotations
 
@@ -12,15 +7,14 @@ import logging
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
+from openai import APITimeoutError, OpenAI, OpenAIError
 import requests
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_URL = "http://localhost:11434/api/chat"
+DEFAULT_URL = "http://localhost:1235/v1"
 DEFAULT_TIMEOUT = 90.0
-DEFAULT_MODEL = "qwen3:0.6b"
-FALLBACK_MODELS = ("qwen3:4b", "qwen3:0.6b")
-LEGACY_DEFAULT_MODELS = {"qwen3.5:4b", "qwen3:4b"}
+DEFAULT_MODEL = "qwen2.5-1.5b-instruct"
 STATUS_REFRESH_INTERVAL = 15.0
 
 SYSTEM_PROMPT = (
@@ -48,8 +42,8 @@ DEFAULT_CONTEXTS = {
 }
 
 
-class OllamaAssistant:
-    """Thin wrapper around the Ollama chat API."""
+class LMStudioAssistant:
+    """Client for LM Studio's local OpenAI-compatible chat API."""
 
     def __init__(
         self,
@@ -57,80 +51,128 @@ class OllamaAssistant:
         model: str = DEFAULT_MODEL,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
-        self.base_url = base_url
-        self.requested_model = model.strip() or DEFAULT_MODEL
+        self.base_url = base_url.rstrip("/")
+        self.requested_model = (model or "").strip()
         self.model = self.requested_model
-        self.fallback_used = False
         self.timeout = timeout
+        self.client = OpenAI(
+            base_url=self.base_url,
+            # The SDK requires a value; LM Studio does not need a real API key.
+            api_key="lm-studio",
+            timeout=self.timeout,
+            max_retries=0,
+        )
         self.connected = False
         self.available = False
+        self.model_found = False
+        self.chat_model = False
+        self.model_loaded: Optional[bool] = None
+        self.models: List[str] = []
+        self.loaded_models: List[str] = []
+        self.chat_models: List[str] = []
+        self.load_state_known = False
         self._last_probe_at = 0.0
         self._probe()
 
     def _probe(self) -> None:
+        self.connected = False
+        self.available = False
+        self.model_found = False
+        self.chat_model = False
+        self.model_loaded = None
+        self.models = []
+        self.loaded_models = []
+        self.chat_models = []
+        self.load_state_known = False
+        self.model = self.requested_model
+
         try:
-            self.model = self.requested_model
-            self.fallback_used = False
-            self.connected = False
-            self.available = False
-            resp = requests.get(self.base_url.replace("/api/chat", "/api/tags"), timeout=3.0)
-            self.connected = resp.ok
-            if self.connected:
-                try:
-                    payload = resp.json()
-                    model_rows = payload.get("models", []) if isinstance(payload, dict) else []
-                    model_names = {
-                        item["name"]
-                        for item in model_rows
-                        if isinstance(item, dict) and isinstance(item.get("name"), str)
-                    }
-                    model_sizes = {
-                        item["name"]: item["size"]
-                        for item in model_rows
-                        if isinstance(item, dict)
-                        and isinstance(item.get("name"), str)
-                        and isinstance(item.get("size"), (int, float))
-                    }
-                    candidates = [self.requested_model] if self.requested_model in model_names else []
-                    if self.requested_model in LEGACY_DEFAULT_MODELS | {DEFAULT_MODEL}:
-                        candidates.extend(
-                            candidate
-                            for candidate in FALLBACK_MODELS
-                            if candidate in model_names and candidate not in candidates
-                        )
-                        candidates.extend(
-                            sorted(
-                                model_names.difference(candidates),
-                                key=lambda name: (model_sizes.get(name, float("inf")), name),
-                            )
-                        )
-                    for candidate in candidates:
-                        if self._model_is_available(candidate):
-                            self.model = candidate
-                            self.available = True
-                            break
-                    self.fallback_used = self.available and self.model != self.requested_model
-                except (ValueError, TypeError) as exc:
-                    logger.warning("Ollama returned invalid model metadata: %s", exc)
-                    self.available = False
-        except Exception as exc:
-            logger.warning("Ollama probe failed: %s", exc)
-            self.connected = False
-            self.available = False
+            api_models = [
+                item.id
+                for item in self.client.models.list(timeout=3.0).data
+                if isinstance(getattr(item, "id", None), str)
+            ]
+            self.connected = True
+
+            native_url = self._native_models_url()
+            try:
+                native_response = requests.get(native_url, timeout=3.0)
+                if native_response.ok:
+                    native_payload = native_response.json()
+                    native_rows = native_payload.get("models", []) if isinstance(native_payload, dict) else []
+                    if not isinstance(native_rows, list):
+                        raise TypeError("LM Studio loaded-model listing was not an array.")
+                    available_models: List[str] = []
+                    loaded_models = set()
+                    chat_models = set()
+                    for item in native_rows:
+                        if not isinstance(item, dict):
+                            continue
+                        key = item.get("key")
+                        if isinstance(key, str):
+                            available_models.append(key)
+                            if item.get("type") == "llm":
+                                chat_models.add(key)
+                            instances = item.get("loaded_instances", [])
+                            if isinstance(instances, list) and instances:
+                                loaded_models.add(key)
+                                for instance in instances:
+                                    if isinstance(instance, dict) and isinstance(instance.get("id"), str):
+                                        loaded_models.add(instance["id"])
+                                        if item.get("type") == "llm":
+                                            chat_models.add(instance["id"])
+                    self.models = list(dict.fromkeys(available_models + api_models))
+                    self.loaded_models = sorted(loaded_models)
+                    self.chat_models = sorted(chat_models)
+                    self.load_state_known = True
+                else:
+                    logger.warning("LM Studio loaded-model check failed: HTTP %s", native_response.status_code)
+                    self.models = list(dict.fromkeys(api_models))
+                    self.chat_models = list(api_models)
+            except requests.RequestException as exc:
+                logger.warning("LM Studio loaded-model check failed: %s", exc)
+                self.models = list(dict.fromkeys(api_models))
+                self.chat_models = list(api_models)
+            except (ValueError, TypeError) as exc:
+                logger.warning("LM Studio returned invalid loaded-model metadata: %s", exc)
+                self.models = list(dict.fromkeys(api_models))
+                self.chat_models = list(api_models)
+
+            if not self.model:
+                selected_model = next(
+                    (
+                        model
+                        for model in api_models
+                        if model in self.chat_models and model in self.loaded_models
+                    ),
+                    None,
+                )
+                if selected_model is None:
+                    selected_model = next((model for model in api_models if model in self.chat_models), None)
+                self.model = selected_model or (api_models[0] if api_models else (self.models[0] if self.models else ""))
+            if self.model:
+                self.model_found = self.model in self.models or self.model in self.loaded_models
+                self.chat_model = self.model in self.chat_models
+                self.model_loaded = self.model in self.loaded_models if self.load_state_known else None
+                self.available = (
+                    self.model_found
+                    and self.chat_model
+                    and self.model in api_models
+                    and self.model_loaded is not False
+                )
+        except OpenAIError as exc:
+            self.connected = getattr(exc, "status_code", None) is not None
+            logger.warning("LM Studio model listing failed: %s", exc)
+        except requests.RequestException as exc:
+            logger.warning("LM Studio probe failed: %s", exc)
+        except (ValueError, TypeError) as exc:
+            logger.warning("LM Studio returned invalid model metadata: %s", exc)
         finally:
             self._last_probe_at = time.monotonic()
 
-    def _model_is_available(self, model_name: str) -> bool:
-        try:
-            response = requests.post(
-                self.base_url.replace("/api/chat", "/api/show"),
-                json={"model": model_name},
-                timeout=3.0,
-            )
-            return response.ok
-        except requests.RequestException as exc:
-            logger.warning("Ollama model check failed for %s: %s", model_name, exc)
-            return False
+    def _native_models_url(self) -> str:
+        server_url = self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
+        return f"{server_url}/api/v1/models"
 
     def chat(
         self,
@@ -140,28 +182,23 @@ class OllamaAssistant:
         max_tokens: int = 320,
         conversation_history: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
+        self.status()
         if not self.available:
-            return self._failure("ollama_unavailable", "Ollama is not available or the configured model was not found.")
+            return self._failure("lm_studio_unavailable", self._unavailable_detail())
 
-        data = self._build_payload(message, context, structured_data, max_tokens, conversation_history)
+        payload = self._build_payload(message, context, structured_data, max_tokens, conversation_history)
         try:
-            resp = requests.post(
-                self.base_url,
-                json=data,
-                timeout=self.timeout,
+            response = self.client.chat.completions.create(
+                **payload,
             )
-            if not resp.ok:
-                return self._failure("ollama_api_error", resp.text)
-            payload = resp.json()
-            if isinstance(payload, dict):
-                msg = payload.get("message", {}) if isinstance(payload.get("message", {}), dict) else {}
-                text = msg.get("content", "")
-            else:
-                text = str(payload)
+            choices = response.choices
+            choice = choices[0] if choices else None
+            text = choice.message.content if choice and choice.message else ""
             return self._parse_text(text, message, context, structured_data)
-        except Exception as exc:
-            logger.warning("Ollama request failed: %s", exc)
-            return self._failure("ollama_api_error", str(exc))
+        except OpenAIError as exc:
+            logger.warning("LM Studio chat request failed: %s", exc)
+            error_code = "lm_studio_timeout" if isinstance(exc, APITimeoutError) else "lm_studio_api_error"
+            return self._failure(error_code, str(exc))
 
     def stream_chat(
         self,
@@ -171,8 +208,9 @@ class OllamaAssistant:
         max_tokens: int = 320,
         conversation_history: Optional[List[Dict[str, str]]] = None,
     ) -> Iterator[str]:
+        self.status()
         if not self.available:
-            raise RuntimeError("Ollama is not available or the configured model was not found.")
+            raise RuntimeError(self._unavailable_detail())
 
         payload = self._build_payload(
             message,
@@ -183,38 +221,21 @@ class OllamaAssistant:
         )
         payload["stream"] = True
         try:
-            with requests.post(
-                self.base_url,
-                json=payload,
-                timeout=(3.0, self.timeout),
-                stream=True,
-            ) as response:
-                if not response.ok:
-                    detail = response.text.strip() or f"HTTP {response.status_code}"
-                    raise RuntimeError(f"Ollama request failed: {detail}")
-
+            with self.client.chat.completions.create(**payload) as response:
                 received_text = False
-                for line in response.iter_lines(decode_unicode=True):
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        raise RuntimeError("Ollama returned an invalid streaming response.") from exc
-
-                    if chunk.get("error"):
-                        raise RuntimeError(f"Ollama error: {chunk['error']}")
-                    message_chunk = chunk.get("message", {})
-                    text = message_chunk.get("content", "") if isinstance(message_chunk, dict) else ""
+                for chunk in response:
+                    choice = chunk.choices[0] if chunk.choices else None
+                    text = choice.delta.content if choice and choice.delta else ""
                     if text:
                         received_text = True
                         yield text
 
                 if not received_text:
-                    raise RuntimeError("Ollama returned no final answer.")
-        except requests.RequestException as exc:
-            logger.warning("Ollama streaming request failed: %s", exc)
-            raise RuntimeError(f"Could not reach the local Ollama service: {exc}") from exc
+                    raise RuntimeError("LM Studio returned no final answer.")
+        except OpenAIError as exc:
+            logger.warning("LM Studio streaming request failed: %s", exc)
+            error_code = "timed out" if isinstance(exc, APITimeoutError) else "failed"
+            raise RuntimeError(f"LM Studio request {error_code}: {exc}") from exc
 
     def status(self, refresh: bool = False) -> Dict[str, Any]:
         if refresh or time.monotonic() - self._last_probe_at >= STATUS_REFRESH_INTERVAL:
@@ -224,14 +245,28 @@ class OllamaAssistant:
             "available": self.available,
             "model": self.model,
             "requested_model": self.requested_model,
-            "fallback_used": self.fallback_used,
+            "models": list(self.models),
+            "loaded_models": list(self.loaded_models),
+            "chat_models": list(self.chat_models),
+            "model_found": self.model_found,
+            "chat_model": self.chat_model,
+            "model_loaded": self.model_loaded,
+            "load_state_known": self.load_state_known,
             "api_url": self.base_url,
             "installed": self.connected,
         }
 
-    # ------------------------------------------------------------------
-    # Internals
-    # ------------------------------------------------------------------
+    def _unavailable_detail(self) -> str:
+        if not self.connected:
+            return "Cannot connect to LM Studio. Start its local server and retry."
+        if self.model and not self.model_found:
+            return f"Model '{self.model}' is not available in LM Studio."
+        if self.model and not self.chat_model:
+            return f"Model '{self.model}' is not a chat model."
+        if self.model and self.model_loaded is False:
+            return f"Model '{self.model}' is not loaded in LM Studio. Load it and retry."
+        return "LM Studio is connected, but no chat model is currently available."
+
     def _build_payload(
         self,
         message: str,
@@ -254,27 +289,30 @@ class OllamaAssistant:
             "Data:\n"
         )
         if structured_data:
-            payload_for_llm = json.dumps(structured_data, ensure_ascii=False, indent=2)
-            content += payload_for_llm
+            content += json.dumps(structured_data, ensure_ascii=False, indent=2)
         else:
             content += "No structured data supplied."
-
         content += f"\n\nUser: {message}"
         messages.append({"role": "user", "content": content})
         return {
             "model": self.model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": 0.25, "num_ctx": 1024, "num_predict": max_tokens},
-            "keep_alive": 300,
+            "temperature": 0.25,
+            "max_tokens": max_tokens,
         }
 
-    def _parse_text(self, text: str, user_message: str, context: str, structured_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def _parse_text(
+        self,
+        text: str,
+        user_message: str,
+        context: str,
+        structured_data: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         clean = " ".join((text or "").split())
         if not clean:
-            return self._failure("empty_response", "Ollama returned no final answer.")
+            return self._failure("empty_response", "LM Studio returned no final answer.")
         try:
-            json.loads(clean)
             parsed = json.loads(clean)
             if isinstance(parsed, dict):
                 return {
