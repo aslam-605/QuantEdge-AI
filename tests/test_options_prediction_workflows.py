@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
 import numpy as np
 import pandas as pd
 from openai import APITimeoutError, OpenAIError
@@ -308,7 +309,9 @@ class TestIntegratedAnalysisHelpers(unittest.TestCase):
             ["qwen2.5-1.5b-instruct"],
             [{"type": "llm", "key": "qwen2.5-1.5b-instruct", "loaded_instances": [{"id": "qwen2.5-1.5b-instruct"}]}],
         )
-        client.chat.completions.create.side_effect = APITimeoutError(request=Mock())
+        client.chat.completions.create.side_effect = APITimeoutError(
+            request=httpx.Request("POST", "http://localhost:1235/v1/chat/completions")
+        )
         with patch("modules.ai_assistant.OpenAI", return_value=client), patch(
             "modules.ai_assistant.requests.get", return_value=native_response
         ):

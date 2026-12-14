@@ -14,14 +14,22 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import DEFAULT_MODEL, LMStudioAssistant  # noqa: E402
+from modules.ai_assistant import (  # noqa: E402
+    DEFAULT_MODEL,
+    create_ai_assistant,
+    get_ai_provider_config,
+)
 from modules.charting import CHART_INDICATORS  # noqa: E402
 from modules.market_data import DEFAULT_FEEDS, market  # noqa: E402
 
 
 @st.cache_resource(show_spinner=False)
-def _assistant_for_model(model_name: str, model_cache_version: str):
-    return LMStudioAssistant(model=model_name)
+def _assistant_for_model(provider: str, base_url: str, model_name: str, model_cache_version: str):
+    return create_ai_assistant(
+        provider=provider,
+        lm_base_url=base_url,
+        lm_model=model_name,
+    )
 
 
 def app():
@@ -83,31 +91,60 @@ def app():
 
     with ai_tab:
         st.subheader("AI and ML")
-        model_name = st.text_input(
-            "LM Studio model ID",
-            value=st.session_state.get("lm_studio_model", DEFAULT_MODEL),
-            placeholder="Auto-select a model exposed by LM Studio",
-            help="Leave blank to auto-select; otherwise enter a model ID available in LM Studio.",
+        provider_config = get_ai_provider_config()
+        provider = provider_config["provider"] or "lm_studio"
+        lm_base_url = provider_config["lm_studio_base_url"] or "http://localhost:1235/v1"
+        gemini_model = provider_config["gemini_model"] or "gemini-3.8-flash"
+
+        if provider == "lm_studio":
+            model_name = st.text_input(
+                "LM Studio model ID",
+                value=st.session_state.get("lm_studio_model", DEFAULT_MODEL),
+                placeholder="Auto-select a model exposed by LM Studio",
+                help="Leave blank to auto-select; otherwise enter a model ID available in LM Studio.",
+            )
+            st.session_state["lm_studio_model"] = model_name
+        else:
+            model_name = gemini_model
+            st.caption(f"Gemini model: `{gemini_model}`")
+            st.caption("Gemini credentials are read securely from Streamlit secrets or environment variables.")
+
+        assistant = _assistant_for_model(
+            provider,
+            lm_base_url,
+            model_name,
+            f"{provider}:{lm_base_url}:{model_name}",
         )
-        st.session_state["lm_studio_model"] = model_name
-        assistant = _assistant_for_model(model_name, DEFAULT_MODEL)
         status = assistant.status()
         ai_columns = st.columns(2)
-        ai_columns[0].metric("LM Studio server", "Connected" if status["connected"] else "Unavailable")
-        model_status = "Unavailable"
-        if status["model"]:
-            if not status["model_found"]:
-                model_status = "Not found"
-            elif not status["chat_model"]:
-                model_status = "Not a chat model"
-            elif status["model_loaded"] is True:
-                model_status = status["model"]
-            elif status["model_loaded"] is False:
-                model_status = "Not loaded"
-            elif status["available"]:
-                model_status = "Unverified"
-        ai_columns[1].metric("Loaded model", model_status)
-        if status["models"]:
+        if provider == "gemini":
+            ai_columns[0].metric("Gemini API", "Connected" if status["connected"] else "Unavailable")
+            model_status = status["model"] if status["available"] else "Unavailable"
+            ai_columns[1].metric("Active model", model_status)
+            if status.get("error_code") == "gemini_missing_api_key":
+                st.warning("GEMINI_API_KEY is not configured.")
+            elif status.get("error_code") == "gemini_auth_error":
+                st.warning("The configured Gemini API key is invalid or unauthorized.")
+            elif status.get("error_code") == "gemini_rate_limit":
+                st.warning("Gemini API rate limit exceeded. Wait briefly and retry.")
+            elif status.get("error_code") == "gemini_timeout":
+                st.warning("Gemini API timed out. Retry the request.")
+        else:
+            ai_columns[0].metric("LM Studio server", "Connected" if status["connected"] else "Unavailable")
+            model_status = "Unavailable"
+            if status["model"]:
+                if not status["model_found"]:
+                    model_status = "Not found"
+                elif not status["chat_model"]:
+                    model_status = "Not a chat model"
+                elif status["model_loaded"] is True:
+                    model_status = status["model"]
+                elif status["model_loaded"] is False:
+                    model_status = "Not loaded"
+                elif status["available"]:
+                    model_status = "Unverified"
+            ai_columns[1].metric("Loaded model", model_status)
+        if provider == "lm_studio" and status["models"]:
             st.caption(f"Model IDs reported by LM Studio: {', '.join(status['models'])}")
         ml_settings = st.session_state.setdefault("qe_ml_settings", {"lookahead_days": 5, "bear_threshold": -0.03, "bull_threshold": 0.03})
         ml_columns = st.columns(3)

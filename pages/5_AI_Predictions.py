@@ -16,7 +16,11 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 logging.basicConfig(level=logging.INFO)
 
-from modules.ai_assistant import DEFAULT_MODEL, LMStudioAssistant  # noqa: E402
+from modules.ai_assistant import (  # noqa: E402
+    DEFAULT_MODEL,
+    create_ai_assistant,
+    get_ai_provider_config,
+)
 from modules.charting import render_interactive_chart  # noqa: E402
 from modules.database import get_connection  # noqa: E402
 from modules.indicators import IndicatorEngine  # noqa: E402
@@ -67,8 +71,12 @@ def _provider_chain(symbol: str, expiry: str):
 
 
 @st.cache_resource(show_spinner=False)
-def _assistant(model_name: str, model_cache_version: str):
-    return LMStudioAssistant(model=model_name)
+def _assistant(provider: str, base_url: str, model_name: str, model_cache_version: str):
+    return create_ai_assistant(
+        provider=provider,
+        lm_base_url=base_url,
+        lm_model=model_name,
+    )
 
 
 def _fmt(value, decimals: int = 2) -> str:
@@ -342,7 +350,12 @@ def app():
             "chain_context": chain_stats,
         }
         st.session_state["qe_analysis_payload"] = _json_safe(analysis_payload)
-        ask_assistant = st.button("Ask LM Studio to explain this option context", key="prediction_option_lm_studio")
+        provider_config = get_ai_provider_config()
+        provider_name = "Gemini" if provider_config["provider"] == "gemini" else "LM Studio"
+        ask_assistant = st.button(
+            f"Ask {provider_name} to explain this option context",
+            key="prediction_option_ai_assistant",
+        )
     else:
         with st.spinner(f"Fetching latest available {label} data..."):
             history = _latest_history(symbol, interval)
@@ -482,23 +495,39 @@ def app():
             "signal": signal,
         }
         st.session_state["qe_analysis_payload"] = _json_safe(analysis_payload)
-        ask_assistant = st.button("Ask LM Studio to explain this analysis", key="prediction_equity_lm_studio")
+        provider_config = get_ai_provider_config()
+        provider_name = "Gemini" if provider_config["provider"] == "gemini" else "LM Studio"
+        ask_assistant = st.button(
+            f"Ask {provider_name} to explain this analysis",
+            key="prediction_equity_ai_assistant",
+        )
 
     if ask_assistant:
-        assistant = _assistant(st.session_state.get("lm_studio_model", DEFAULT_MODEL), DEFAULT_MODEL)
+        provider_config = get_ai_provider_config()
+        provider = provider_config["provider"] or "lm_studio"
+        lm_model = st.session_state.get("lm_studio_model", DEFAULT_MODEL)
+        lm_base_url = provider_config["lm_studio_base_url"] or "http://localhost:1235/v1"
+        gemini_model = provider_config["gemini_model"] or "gemini-3.8-flash"
+        assistant = _assistant(
+            provider,
+            lm_base_url,
+            lm_model if provider == "lm_studio" else gemini_model,
+            f"{provider}:{lm_base_url}:{lm_model}:{gemini_model}",
+        )
+        provider_name = "Gemini" if provider == "gemini" else "LM Studio"
         question = (
             "Explain the current condition, trend, supporting and contradicting evidence, levels, risks, "
             "invalidation conditions, and whether waiting or a paper trade is more prudent. "
             "Use only supplied values; explicitly say when information is unavailable."
         )
-        with st.spinner("Requesting an explanation from LM Studio..."):
+        with st.spinner(f"Requesting an explanation from {provider_name}..."):
             answer = assistant.chat(question, context="trading_signals", structured_data=_json_safe(analysis_payload))
         if answer.get("success"):
             st.session_state["qe_last_ai_insight"] = answer.get("assistant_reply", "")
-            st.subheader("LM Studio explanation")
+            st.subheader(f"{provider_name} explanation")
             st.write(answer.get("assistant_reply", ""))
         else:
-            st.info(answer.get("message", "LM Studio did not return a response."))
+            st.info(answer.get("message", f"{provider_name} did not return a response."))
 
 
 if __name__ == "__main__":

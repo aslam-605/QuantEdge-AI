@@ -262,11 +262,6 @@ def interactive_candlestick_figure(
             name="OHLC",
             increasing_line_color=GREEN,
             decreasing_line_color=RED,
-            hovertemplate=(
-                "Date: %{x|%Y-%m-%d %H:%M}<br>Open: %{open:.2f}<br>"
-                "High: %{high:.2f}<br>Low: %{low:.2f}<br>Close: %{close:.2f}"
-                "<extra>OHLC</extra>"
-            ),
         ),
         row=1,
         col=1,

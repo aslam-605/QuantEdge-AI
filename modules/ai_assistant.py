@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
 from openai import APITimeoutError, OpenAI, OpenAIError
 import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_URL = "http://localhost:1235/v1"
 DEFAULT_TIMEOUT = 90.0
 DEFAULT_MODEL = "qwen2.5-1.5b-instruct"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 STATUS_REFRESH_INTERVAL = 15.0
 
 SYSTEM_PROMPT = (
@@ -40,6 +47,69 @@ DEFAULT_CONTEXTS = {
     "market_summary": "Write a short, neutral market summary from the supplied market data. State whether data is LIVE, DELAYED, HISTORICAL, SIMULATED, or UNAVAILABLE.",
     "stock_performance": "Summarise supplied stock performance using the actual price, change, volume, and indicator data. Do not add unsupported facts.",
 }
+
+
+def _read_streamlit_secret(name: str) -> Optional[str]:
+    try:
+        value = st.secrets.get(name)
+    except Exception:
+        return None
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _configured_value(name: str, default: Optional[str] = None) -> Optional[str]:
+    secret_value = _read_streamlit_secret(name)
+    if secret_value is not None:
+        return secret_value
+    environment_value = os.getenv(name)
+    if environment_value is not None and environment_value.strip():
+        return environment_value.strip()
+    return default
+
+
+def get_ai_provider_config() -> Dict[str, Optional[str]]:
+    provider = (_configured_value("AI_PROVIDER", "lm_studio") or "lm_studio").strip().lower()
+    if provider in {"google", "google_gemini", "gemini"}:
+        provider = "gemini"
+    elif provider not in {"lm_studio", "gemini"}:
+        provider = "lm_studio"
+
+    return {
+        "provider": provider,
+        "lm_studio_base_url": _configured_value("LM_STUDIO_BASE_URL", DEFAULT_URL),
+        "lm_studio_model": _configured_value("LM_STUDIO_MODEL", DEFAULT_MODEL),
+        "gemini_api_key": _configured_value("GEMINI_API_KEY"),
+        "gemini_model": _configured_value("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+    }
+
+
+def create_ai_assistant(
+    provider: Optional[str] = None,
+    lm_base_url: Optional[str] = None,
+    lm_model: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: Optional[str] = None,
+) -> Any:
+    config = get_ai_provider_config()
+    selected_provider = (provider or config["provider"]).strip().lower()
+    if selected_provider in {"google", "google_gemini", "gemini"}:
+        selected_provider = "gemini"
+    elif selected_provider != "lm_studio":
+        selected_provider = "lm_studio"
+
+    if selected_provider == "gemini":
+        return GeminiAssistant(
+            api_key=gemini_api_key if gemini_api_key is not None else config["gemini_api_key"],
+            model=gemini_model or config["gemini_model"] or DEFAULT_GEMINI_MODEL,
+        )
+
+    return LMStudioAssistant(
+        base_url=lm_base_url or config["lm_studio_base_url"] or DEFAULT_URL,
+        model=lm_model or config["lm_studio_model"] or DEFAULT_MODEL,
+    )
 
 
 class LMStudioAssistant:
@@ -344,4 +414,229 @@ class LMStudioAssistant:
             "assistant_reply": "I could not reach the local assistant right now.",
             "structured": None,
             "context": "default",
+        }
+
+
+class GeminiAssistant:
+    """Client for Google's Gemini API through its OpenAI-compatible endpoint."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = DEFAULT_GEMINI_MODEL,
+        base_url: str = GEMINI_URL,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.requested_model = (model or "").strip() or DEFAULT_GEMINI_MODEL
+        self.model = self.requested_model
+        self.timeout = timeout
+        self.api_key = (api_key or "").strip()
+        self.client: Optional[OpenAI] = None
+        self.connected = False
+        self.available = False
+        self.error_code: Optional[str] = None
+        self.error_detail: Optional[str] = None
+        self._last_probe_at = 0.0
+        if self.api_key:
+            self.client = OpenAI(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout=self.timeout,
+                max_retries=0,
+            )
+        self._probe()
+
+    def _probe(self) -> None:
+        self.connected = False
+        self.available = False
+        self.error_code = None
+        self.error_detail = None
+
+        if not self.api_key:
+            self.error_code = "gemini_missing_api_key"
+            self.error_detail = "Gemini API key is missing. Configure GEMINI_API_KEY in Streamlit secrets or environment variables."
+        elif self.client is None:
+            self.error_code = "gemini_unavailable"
+            self.error_detail = "Gemini client is unavailable."
+        else:
+            try:
+                self.client.models.list(timeout=3.0)
+                self.connected = True
+                self.available = True
+            except OpenAIError as exc:
+                self.error_code, self.error_detail = self._classify_error(exc)
+                logger.warning("Gemini model probe failed: %s", self.error_detail)
+            except (ValueError, TypeError) as exc:
+                self.error_code = "gemini_api_error"
+                self.error_detail = f"Gemini returned invalid configuration or response data: {exc}"
+
+        self._last_probe_at = time.monotonic()
+
+    def _safe_error_detail(self, exc: Exception) -> str:
+        detail = str(exc)
+        if self.api_key:
+            detail = detail.replace(self.api_key, "[REDACTED]")
+        return " ".join(detail.split())
+
+    def _classify_error(self, exc: Exception) -> tuple[str, str]:
+        if isinstance(exc, APITimeoutError):
+            return "gemini_timeout", "The Gemini API timed out. Retry the request."
+
+        status_code = getattr(exc, "status_code", None)
+        if status_code in {401, 403}:
+            return "gemini_auth_error", "The Gemini API key is invalid or unauthorized."
+        if status_code == 429:
+            return "gemini_rate_limit", "Gemini API rate limit exceeded. Wait briefly and retry."
+        if status_code == 408:
+            return "gemini_timeout", "The Gemini API timed out. Retry the request."
+
+        detail = self._safe_error_detail(exc)
+        return "gemini_api_error", f"Gemini API request failed: {detail}"
+
+    def chat(
+        self,
+        message: str,
+        context: str = "market_summary",
+        structured_data: Optional[Dict[str, Any]] = None,
+        max_tokens: int = 320,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        self.status()
+        if not self.available:
+            return self._failure(
+                self.error_code or "gemini_unavailable",
+                self.error_detail or "Gemini is unavailable.",
+                context,
+            )
+
+        payload = self._build_payload(message, context, structured_data, max_tokens, conversation_history)
+        try:
+            response = self.client.chat.completions.create(**payload)
+            choices = response.choices
+            choice = choices[0] if choices else None
+            text = choice.message.content if choice and choice.message else ""
+            return self._parse_text(text, context)
+        except OpenAIError as exc:
+            error_code, detail = self._classify_error(exc)
+            logger.warning("Gemini chat request failed: %s", detail)
+            return self._failure(error_code, detail, context)
+
+    def stream_chat(
+        self,
+        message: str,
+        context: str = "market_summary",
+        structured_data: Optional[Dict[str, Any]] = None,
+        max_tokens: int = 320,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> Iterator[str]:
+        self.status()
+        if not self.available:
+            raise RuntimeError(self.error_detail or "Gemini is unavailable.")
+
+        payload = self._build_payload(message, context, structured_data, max_tokens, conversation_history)
+        payload["stream"] = True
+        try:
+            with self.client.chat.completions.create(**payload) as response:
+                received_text = False
+                for chunk in response:
+                    choice = chunk.choices[0] if chunk.choices else None
+                    text = choice.delta.content if choice and choice.delta else ""
+                    if text:
+                        received_text = True
+                        yield text
+                if not received_text:
+                    raise RuntimeError("Gemini returned no final answer.")
+        except OpenAIError as exc:
+            error_code, detail = self._classify_error(exc)
+            logger.warning("Gemini streaming request failed: %s", detail)
+            raise RuntimeError(detail) from exc
+
+    def status(self, refresh: bool = False) -> Dict[str, Any]:
+        if refresh or time.monotonic() - self._last_probe_at >= STATUS_REFRESH_INTERVAL:
+            self._probe()
+        return {
+            "connected": self.connected,
+            "available": self.available,
+            "model": self.model,
+            "requested_model": self.requested_model,
+            "models": [self.model] if self.available else [],
+            "loaded_models": [self.model] if self.available else [],
+            "chat_models": [self.model] if self.available else [],
+            "model_found": self.available,
+            "chat_model": self.available,
+            "model_loaded": True if self.available else None,
+            "load_state_known": True,
+            "api_url": self.base_url,
+            "installed": bool(self.api_key),
+            "provider": "gemini",
+            "error_code": self.error_code,
+        }
+
+    def _build_payload(
+        self,
+        message: str,
+        context: str,
+        structured_data: Optional[Dict[str, Any]],
+        max_tokens: int,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        context_text = DEFAULT_CONTEXTS.get(context, "Answer the question using the supplied data only.")
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if conversation_history:
+            messages.extend(
+                {"role": item["role"], "content": item["content"]}
+                for item in conversation_history[-6:]
+                if item.get("role") in {"user", "assistant"} and item.get("content")
+            )
+        content = "Context:\n" f"{context_text}\n\n" "Data:\n"
+        if structured_data:
+            content += json.dumps(structured_data, ensure_ascii=False, indent=2)
+        else:
+            content += "No structured data supplied."
+        content += f"\n\nUser: {message}"
+        messages.append({"role": "user", "content": content})
+        return {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "temperature": 0.25,
+            "max_tokens": max_tokens,
+        }
+
+    def _parse_text(self, text: str, context: str) -> Dict[str, Any]:
+        clean = " ".join((text or "").split())
+        if not clean:
+            return self._failure("empty_response", "Gemini returned no final answer.", context)
+        try:
+            parsed = json.loads(clean)
+            if isinstance(parsed, dict):
+                return {
+                    "available": True,
+                    "success": True,
+                    "text": text,
+                    "assistant_reply": parsed.get("answer") or clean,
+                    "structured": parsed,
+                    "context": context,
+                }
+        except json.JSONDecodeError:
+            pass
+        return {
+            "available": True,
+            "success": True,
+            "text": clean,
+            "assistant_reply": clean,
+            "structured": None,
+            "context": context,
+        }
+
+    def _failure(self, code: str, detail: str, context: str) -> Dict[str, Any]:
+        return {
+            "available": False,
+            "success": False,
+            "error_code": code,
+            "message": detail,
+            "assistant_reply": "I could not reach Gemini right now.",
+            "structured": None,
+            "context": context,
         }
